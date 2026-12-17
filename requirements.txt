@@ -1,0 +1,5 @@
+aiogram==3.34.0
+anthropic==2.21.0
+aiosqlite==0.22.1
+asyncpg==0.32.0
+tzdata

@@ -1,0 +1,461 @@
+"""Shaxsiy xabarlar, kanal va izohlar uchun Telegram yordamchi bot."""
+import asyncio
+import hashlib
+import logging
+import os
+import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.filters import Command, CommandObject
+from aiogram.types import (BusinessConnection, CallbackQuery, InlineKeyboardButton,
+                           InlineKeyboardMarkup, Message)
+from aiohttp import web
+
+from ai import AI
+from db import DB
+
+log = logging.getLogger("bot")
+TZ = ZoneInfo("Asia/Tashkent")
+OWNER_ID = int(os.getenv("OWNER_ID", "0"))
+CHANNEL_ID = os.getenv("CHANNEL_ID", "")          # @kanalim yoki -100...
+DAILY_LIMIT = int(os.getenv("DAILY_LIMIT", "300"))  # byudjetni himoya qiladi
+DEBOUNCE = float(os.getenv("DEBOUNCE", "8"))        # ketma-ket xabarlarni yig'ish (soniya)
+PAUSE = 30 * 60                                     # o'zingiz yozsangiz, bot shu chatda jim turadi
+
+router = Router()
+db: DB = None
+ai: AI = None
+buffers: dict = {}
+paused: dict = {}
+tasks: set = set()
+
+
+def now():
+    return datetime.now(TZ)
+
+
+def buttons(*rows):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows])
+
+
+async def knowledge():
+    facts = await db.all("SELECT text FROM facts ORDER BY id")
+    samples = await db.all("SELECT text FROM samples ORDER BY id DESC LIMIT 25")
+    return "\n".join(f["text"] for f in facts), "\n---\n".join(s["text"] for s in samples)
+
+
+async def remember(chat, role, text):
+    await db.run("INSERT INTO history (chat, role, text) VALUES ($1, $2, $3)", chat, role, text[:2000])
+    await db.run("DELETE FROM history WHERE chat=$1 AND id NOT IN "
+                 "(SELECT id FROM history WHERE chat=$1 ORDER BY id DESC LIMIT 12)", chat)
+
+
+async def within_limit():
+    key = f"used:{now():%Y-%m-%d}"
+    used = int(await db.get(key, "0"))
+    if used >= DAILY_LIMIT:
+        return False
+    await db.set(key, used + 1)
+    return True
+
+
+# ---------- Javob berish ----------
+
+async def escalate(bot, msg, question, draft):
+    row = await db.one(
+        "INSERT INTO pending (chat_id, conn, reply_to, question, draft) VALUES ($1,$2,$3,$4,$5) RETURNING id",
+        msg.chat.id, msg.business_connection_id, msg.message_id, question[:1500], draft[:2500])
+    pid = row["id"]
+    name = msg.from_user.full_name if msg.from_user else msg.chat.title
+    rows = [[("✅ Yuborish", f"p:send:{pid}")]] if draft else []
+    rows.append([("✖️ O'tkazib yuborish", f"p:skip:{pid}")])
+    sent = await bot.send_message(
+        OWNER_ID,
+        f"❓ {name} yozdi:\n{question[:1500]}\n\n✍️ Qoralama:\n{draft[:2000] or '(yo‘q)'}\n\n"
+        "O'zingiz javob bermoqchi bo'lsangiz, shu xabarga reply qiling.",
+        reply_markup=buttons(*rows))
+    await db.set(f"ask:{sent.message_id}", pid)
+
+
+async def respond(bot, msg, question, where):
+    chat = f"{msg.business_connection_id or ''}:{msg.chat.id}"
+    if msg.business_connection_id and time.time() < paused.get(msg.chat.id, 0):
+        return
+    if not await within_limit():
+        await escalate(bot, msg, question, "")
+        return
+    past = await db.all("SELECT role, text FROM history WHERE chat=$1 ORDER BY id", chat)
+    facts, samples = await knowledge()
+    try:
+        res = await ai.answer(facts, samples, "\n".join(f"{h['role']}: {h['text']}" for h in past),
+                              question, where)
+    except Exception:
+        log.exception("AI xatosi")
+        res = {"action": "escalate", "text": ""}
+    await remember(chat, "foydalanuvchi", question)
+    action, text = res["action"], res["text"].strip()
+    # qoralama rejimida har bir javobni egasi tasdiqlaydi
+    if action == "reply" and await db.get("mode", "auto") == "tekshiruv":
+        action = "escalate"
+    if action == "reply" and text:
+        # kutish paytida egasi o'zi javob yozgan bo'lishi mumkin
+        if msg.business_connection_id and time.time() < paused.get(msg.chat.id, 0):
+            return
+        try:
+            await bot.send_message(msg.chat.id, text[:4000], parse_mode=None,
+                                   business_connection_id=msg.business_connection_id,
+                                   reply_to_message_id=None if msg.business_connection_id else msg.message_id)
+        except Exception:
+            log.exception("Yuborib bo'lmadi")
+            await escalate(bot, msg, question, text)
+            return
+        await remember(chat, "egasi", text)
+    elif action != "ignore":
+        await escalate(bot, msg, question, text)
+
+
+async def queue(bot, msg, where):
+    """Odam ketma-ket yozgan xabarlarni birlashtirib, bitta javob beradi."""
+    text = msg.text or msg.caption
+    if not text:
+        await escalate(bot, msg, "[ovozli xabar, rasm yoki fayl]", "")
+        return
+    key = (msg.business_connection_id, msg.chat.id, msg.from_user.id if msg.from_user else 0)
+    buf = buffers.setdefault(key, {"texts": [], "task": None, "msg": msg})
+    buf["texts"].append(text)
+    buf["msg"] = msg
+    if buf["task"]:
+        buf["task"].cancel()
+
+    async def later():
+        await asyncio.sleep(DEBOUNCE)
+        item = buffers.pop(key)
+        await respond(bot, item["msg"], "\n".join(item["texts"]), where)
+
+    buf["task"] = task = asyncio.create_task(later())
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+
+
+# ---------- Telegram Business: sizning shaxsiy chatlaringiz ----------
+
+@router.business_connection()
+async def connected(conn: BusinessConnection, bot: Bot):
+    if conn.user.id != OWNER_ID:
+        return
+    await db.set("conn", conn.id if conn.is_enabled else "")
+    can = bool(conn.rights and conn.rights.can_reply)
+    await bot.send_message(OWNER_ID, "🔌 Uzildi." if not conn.is_enabled else
+                           f"🔌 Akkauntingizga ulandim. Javob yozish ruxsati: {'bor' if can else 'YOQ'}")
+
+
+@router.business_message()
+async def business(msg: Message, bot: Bot):
+    if msg.business_connection_id != await db.get("conn"):
+        return  # begona akkaunt botni ulagan bo'lsa, ishlamaymiz
+    if msg.sender_business_bot:
+        return  # o'zimiz yuborgan xabar
+    if msg.from_user.id == OWNER_ID:
+        paused[msg.chat.id] = time.time() + PAUSE
+        if msg.text:
+            await remember(f"{msg.business_connection_id}:{msg.chat.id}", "egasi", msg.text)
+        return
+    if msg.from_user.is_bot:
+        return
+    await queue(bot, msg, "egasining shaxsiy chati")
+
+
+# ---------- Egasi buyruqlari ----------
+
+owner = Router()
+owner.message.filter(F.chat.type == "private", F.from_user.id == OWNER_ID)
+owner.callback_query.filter(F.from_user.id == OWNER_ID)
+
+HELP = """Buyruqlar:
+/bilim matn — bot biladigan ma'lumot qo'shish (kurs, narx, jadval, manzil)
+/uslub matn — o'zingiz yozgan namunaviy javob yoki post
+/korish — kiritilganlarni ko'rish
+/ochir bilim 3 — yozuvni o'chirish
+/rejim auto | tekshiruv — oddiy javoblar o'zi ketsinmi
+/reja 7 senariy — 1–14 kunlik kontent reja
+/post mavzu — bitta post qoralamasi
+/avto on | off — yangi rejalar tasdiqsiz chiqsinmi
+/navbat — rejadagi postlar"""
+
+
+@owner.message(Command("start", "help"))
+async def help_(msg: Message):
+    await msg.answer(HELP)
+
+
+@owner.message(Command("bilim", "uslub"))
+async def add(msg: Message, command: CommandObject):
+    table = "facts" if command.command == "bilim" else "samples"
+    if not command.args:
+        return await msg.answer(f"Matn bilan yozing: /{command.command} ...")
+    await db.run(f"INSERT INTO {table} (text) VALUES ($1)", command.args)
+    await msg.answer("✅ Saqlandi")
+
+
+@owner.message(Command("korish"))
+async def show(msg: Message):
+    out = []
+    for name, table in (("bilim", "facts"), ("uslub", "samples")):
+        rows = await db.all(f"SELECT id, text FROM {table} ORDER BY id")
+        out.append(f"— {name} —\n" + ("\n".join(f"{r['id']}. {r['text'][:200]}" for r in rows) or "(bo'sh)"))
+    text = "\n\n".join(out)
+    for i in range(0, len(text), 4000):
+        await msg.answer(text[i:i + 4000], parse_mode=None)
+
+
+@owner.message(Command("ochir"))
+async def delete(msg: Message, command: CommandObject):
+    parts = (command.args or "").split()
+    if len(parts) != 2 or parts[0] not in ("bilim", "uslub") or not parts[1].isdigit():
+        return await msg.answer("Masalan: /ochir bilim 3")
+    table = "facts" if parts[0] == "bilim" else "samples"
+    await db.run(f"DELETE FROM {table} WHERE id=$1", int(parts[1]))
+    await msg.answer("🗑 O'chirildi")
+
+
+@owner.message(Command("rejim", "avto"))
+async def setting(msg: Message, command: CommandObject):
+    key, allowed = ("mode", ("auto", "tekshiruv")) if command.command == "rejim" else ("avto", ("on", "off"))
+    if command.args not in allowed:
+        return await msg.answer(f"/{command.command} {' | '.join(allowed)}")
+    await db.set(key, command.args)
+    await msg.answer(f"✅ {command.command}: {command.args}")
+
+
+def post_buttons(pid, status):
+    row = [("✅ Tasdiqlash", f"r:ok:{pid}")] if status == "draft" else []
+    return buttons(row + [("✖️ Bekor", f"r:no:{pid}")], [("🚀 Hozir chiqarish", f"r:now:{pid}")])
+
+
+async def add_post(bot, when, text, status):
+    row = await db.one("INSERT INTO posts (publish_at, text, status) VALUES ($1,$2,$3) RETURNING id",
+                       when.strftime("%Y-%m-%d %H:%M"), text[:4000], status)
+    mark = "avto ✅" if status == "ok" else "qoralama"
+    await bot.send_message(OWNER_ID, f"#{row['id']} · {when:%d.%m %H:%M} · {mark}\n\n{text[:3900]}",
+                           reply_markup=post_buttons(row["id"], status), parse_mode=None)
+
+
+@owner.message(Command("reja", "post"))
+async def plan(msg: Message, command: CommandObject, bot: Bot):
+    args = command.args or ""
+    days, topic = 1, args
+    if command.command == "reja":
+        head, _, rest = args.partition(" ")
+        if not head.isdigit() or not 1 <= int(head) <= 14:
+            return await msg.answer("Masalan: /reja 7 Python boshlovchilar uchun, har kuni 19:00 da")
+        days, topic = int(head), rest
+    if not topic.strip():
+        return await msg.answer("Mavzu yoki senariyni yozing.")
+    if not await within_limit():
+        return await msg.answer("Bugungi AI limiti tugadi.")
+    await msg.answer("✍️ Tayyorlayapman...")
+    facts, samples = await knowledge()
+    extra = " Faqat BITTA post yoz." if command.command == "post" else ""
+    try:
+        posts = await ai.plan(facts, samples, topic + extra, days, f"{now():%Y-%m-%d %H:%M}")
+    except Exception:
+        log.exception("Reja xatosi")
+        return await msg.answer("AI xatosi. Birozdan keyin qayta urinib ko'ring.")
+    if command.command == "post":
+        posts = posts[:1]
+    status = "ok" if await db.get("avto", "off") == "on" and command.command == "reja" else "draft"
+    # birinchi kunning vaqti o'tib bo'lgan bo'lsa, reja ertadan boshlanadi
+    start = now()
+    first = [p["time"] for p in posts if p["day"] == 1]
+    if first and min(first) <= f"{start:%H:%M}":
+        start += timedelta(days=1)
+    for p in posts:
+        try:
+            hh, mm = map(int, p["time"].split(":"))
+            when = (start + timedelta(days=max(p["day"], 1) - 1)).replace(hour=hh, minute=mm)
+        except ValueError:
+            when = start + timedelta(days=max(p["day"], 1) - 1)
+        await add_post(bot, when, p["text"], status)
+
+
+@owner.message(Command("navbat"))
+async def agenda(msg: Message):
+    rows = await db.all("SELECT * FROM posts WHERE status IN ('draft','ok') ORDER BY publish_at LIMIT 20")
+    if not rows:
+        return await msg.answer("Navbat bo'sh.")
+    for r in rows:
+        await msg.answer(f"#{r['id']} · {r['publish_at']} · {r['status']}\n\n{r['text'][:600]}",
+                         reply_markup=post_buttons(r["id"], r["status"]), parse_mode=None)
+
+
+async def publish(bot, pid):
+    # status'ni avval band qilamiz: bir post ikki marta chiqmasin
+    post = await db.one("UPDATE posts SET status='sending' WHERE id=$1 AND status IN ('draft','ok') "
+                        "RETURNING text", pid)
+    if not post:
+        return False
+    try:
+        await bot.send_message(CHANNEL_ID, post["text"], parse_mode=None)
+    except Exception as e:
+        log.exception("Kanalga chiqmadi")
+        await db.run("UPDATE posts SET status='error' WHERE id=$1", pid)
+        await bot.send_message(OWNER_ID, f"⚠️ #{pid} kanalga chiqmadi: {e}", parse_mode=None)
+        return False
+    await db.run("UPDATE posts SET status='sent' WHERE id=$1", pid)
+    return True
+
+
+@owner.callback_query(F.data.startswith("r:"))
+async def post_action(cb: CallbackQuery, bot: Bot):
+    _, act, pid = cb.data.split(":")
+    pid = int(pid)
+    if act == "now":
+        note = "Chiqarildi" if await publish(bot, pid) else "Chiqarilmadi"
+    else:
+        new, old = ("ok", "('draft')") if act == "ok" else ("cancelled", "('draft','ok')")
+        row = await db.one(f"UPDATE posts SET status=$1 WHERE id=$2 AND status IN {old} RETURNING id", new, pid)
+        note = ("Tasdiqlandi" if act == "ok" else "Bekor qilindi") if row else "Allaqachon hal qilingan"
+    await cb.answer(note)
+
+
+async def deliver(bot, pid, text=None):
+    """Kutayotgan savolga egasi tasdiqlagan javobni yuboradi."""
+    p = await db.one("UPDATE pending SET status='done' WHERE id=$1 AND status='new' RETURNING *", pid)
+    if not p:
+        return "Allaqachon hal qilingan"
+    answer = text or p["draft"]
+    try:
+        await bot.send_message(p["chat_id"], answer[:4000], parse_mode=None,
+                               business_connection_id=p["conn"],
+                               reply_to_message_id=None if p["conn"] else p["reply_to"])
+    except Exception as e:
+        log.exception("Javob ketmadi")
+        await db.run("UPDATE pending SET status='new' WHERE id=$1", pid)
+        return f"Yuborilmadi: {e}"[:190]
+    await remember(f"{p['conn'] or ''}:{p['chat_id']}", "egasi", answer)
+    if text:  # o'z qo'lingiz bilan yozgan javobdan uslub o'rganadi
+        await db.run("INSERT INTO samples (text) VALUES ($1)",
+                     f"Savol: {p['question'][:300]}\nJavob: {text[:700]}")
+    return "Yuborildi ✅"
+
+
+@owner.callback_query(F.data.startswith("p:"))
+async def pending_action(cb: CallbackQuery, bot: Bot):
+    _, act, pid = cb.data.split(":")
+    if act == "skip":
+        await db.run("UPDATE pending SET status='skip' WHERE id=$1 AND status='new'", int(pid))
+        return await cb.answer("O'tkazib yuborildi")
+    await cb.answer(await deliver(bot, int(pid)))
+
+
+@owner.message(F.reply_to_message, F.text)
+async def manual(msg: Message, bot: Bot):
+    pid = await db.get(f"ask:{msg.reply_to_message.message_id}")
+    if pid:
+        await msg.answer(await deliver(bot, int(pid), msg.text))
+
+
+@owner.message()
+async def unknown(msg: Message):
+    await msg.answer(HELP)
+
+
+# ---------- Obunachilar: botga yozganlar va kanal izohlari ----------
+
+public = Router()
+
+
+@public.message(F.chat.type == "private", Command("start"))
+async def hello(msg: Message):
+    await msg.answer("Assalomu alaykum! Men yordamchi botman. Savolingizni yozing.")
+
+
+@public.message(F.chat.type == "private")
+async def direct(msg: Message, bot: Bot):
+    await queue(bot, msg, "botga kelgan murojaat")
+
+
+async def our_group(bot):
+    """Kanalga ulangan muhokama guruhi. Boshqa guruhlarda bot jim turadi."""
+    cached = await db.get(f"group:{CHANNEL_ID}")
+    if not cached and CHANNEL_ID:
+        chat = await bot.get_chat(CHANNEL_ID)
+        cached = str(chat.linked_chat_id or "")
+        if cached:
+            await db.set(f"group:{CHANNEL_ID}", cached)
+    return cached
+
+
+@public.message(F.chat.type == "supergroup")
+async def comment(msg: Message, bot: Bot):
+    # kanal postlari, adminlar va botlarga javob yozmaymiz
+    if msg.is_automatic_forward or msg.sender_chat or not msg.from_user or msg.from_user.is_bot:
+        return
+    if msg.from_user.id == OWNER_ID or not (msg.text or msg.caption):
+        return
+    if str(msg.chat.id) != await our_group(bot):
+        return
+    await queue(bot, msg, "kanal izohlari (hamma ko'radi)")
+
+
+# ---------- Ishga tushirish ----------
+
+async def scheduler(bot):
+    while True:
+        try:
+            due = await db.all("SELECT id FROM posts WHERE status='ok' AND publish_at <= $1",
+                               f"{now():%Y-%m-%d %H:%M}")
+            for r in due:
+                await publish(bot, r["id"])
+        except Exception:
+            log.exception("Rejalashtiruvchi xatosi")
+        await asyncio.sleep(30)
+
+
+def build_dispatcher():
+    dp = Dispatcher()
+    dp.include_routers(router, owner, public)
+    return dp
+
+
+async def main():
+    global db, ai
+    logging.basicConfig(level=logging.INFO)
+    token = os.environ["BOT_TOKEN"]
+    if not OWNER_ID:
+        raise SystemExit("OWNER_ID kiritilmagan")
+    db, ai = DB(), AI()
+    await db.open()
+    bot, dp = Bot(token), build_dispatcher()
+    updates = dp.resolve_used_update_types()
+    base = os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL")  # Render o'zi beradi
+    runner = None
+    if base:
+        from aiogram.webhook.aiohttp_server import SimpleRequestHandler
+        secret = hashlib.sha256(token.encode()).hexdigest()
+        app = web.Application()
+        SimpleRequestHandler(dp, bot, secret_token=secret).register(app, path="/webhook")
+        app.router.add_get("/", lambda r: web.Response(text="ok"))
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000"))).start()
+        await bot.set_webhook(f"{base}/webhook", secret_token=secret, allowed_updates=updates)
+    task = asyncio.create_task(scheduler(bot))
+    try:
+        if base:
+            await asyncio.Event().wait()
+        else:
+            await bot.delete_webhook()
+            await dp.start_polling(bot, allowed_updates=updates)
+    finally:
+        task.cancel()
+        if runner:
+            await runner.cleanup()
+        await db.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
