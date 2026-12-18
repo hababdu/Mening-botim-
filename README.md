@@ -6,8 +6,13 @@ Sizning o'rningizga oddiy savollarga javob beradi, kanalni reja bo'yicha yuritad
 1. @BotFather → /newbot → tokenni oling (BOT_TOKEN).
 2. @BotFather → botingiz sozlamalari → Business Mode (Secretary Mode) ni yoqing.
 3. O'z Telegram ID raqamingizni @userinfobot orqali bilib oling (OWNER_ID).
-4. platform.claude.com da API kalit yarating va balans to'ldiring (ANTHROPIC_API_KEY).
-   Claude.ai obunasi API o'rnini bosmaydi.
+4. AI kalit (kamida bittasi):
+   - GROQ_API_KEY: console.groq.com (bepul tarif bor)
+   - GEMINI_API_KEY: aistudio.google.com (bepul tarif bor)
+   - ANTHROPIC_API_KEY: platform.claude.com (pullik, Claude.ai obunasi o'rnini bosmaydi)
+   Bir nechtasini kiritsangiz, `AI_PROVIDERS=groq,gemini,anthropic` tartibida urinadi:
+   birinchisi xato bersa yoki limiti tugasa, keyingisiga o'tadi. Model nomlari o'zgarsa,
+   GROQ_MODEL, GEMINI_MODEL, MODEL o'zgaruvchilari bilan almashtiring.
 5. neon.tech da baza yarating, ulanish satrini oling (DATABASE_URL).
 
 Kalitlarni hech kimga yubormang va GitHub'ga yuklamang.
