@@ -94,8 +94,8 @@ class AI:
     def __init__(self):
         keys = {"groq": os.getenv("GROQ_API_KEY"), "gemini": os.getenv("GEMINI_API_KEY"),
                 "anthropic": os.getenv("ANTHROPIC_API_KEY")}
-        # Tartib: AI_PROVIDERS="groq,gemini,anthropic". Birinchisi ishlamasa, keyingisiga o'tadi.
-        order = [p.strip() for p in os.getenv("AI_PROVIDERS", "groq,gemini,anthropic").split(",")]
+        # Tartib: AI_PROVIDERS="gemini,groq,anthropic". Birinchisi ishlamasa, keyingisiga o'tadi.
+        order = [p.strip() for p in os.getenv("AI_PROVIDERS", "gemini,groq,anthropic").split(",")]
         self.providers = [p for p in order if keys.get(p)]
         if not self.providers:
             raise SystemExit("Hech bo'lmasa bitta kalit kerak: GROQ_API_KEY, GEMINI_API_KEY yoki ANTHROPIC_API_KEY")

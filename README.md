@@ -10,7 +10,7 @@ Sizning o'rningizga oddiy savollarga javob beradi, kanalni reja bo'yicha yuritad
    - GROQ_API_KEY: console.groq.com (bepul tarif bor)
    - GEMINI_API_KEY: aistudio.google.com (bepul tarif bor)
    - ANTHROPIC_API_KEY: platform.claude.com (pullik, Claude.ai obunasi o'rnini bosmaydi)
-   Bir nechtasini kiritsangiz, `AI_PROVIDERS=groq,gemini,anthropic` tartibida urinadi:
+   Bir nechtasini kiritsangiz, `AI_PROVIDERS=gemini,groq,anthropic` tartibida urinadi:
    birinchisi xato bersa yoki limiti tugasa, keyingisiga o'tadi. Model nomlari o'zgarsa,
    GROQ_MODEL, GEMINI_MODEL, MODEL o'zgaruvchilari bilan almashtiring.
 5. neon.tech da baza yarating, ulanish satrini oling (DATABASE_URL).
