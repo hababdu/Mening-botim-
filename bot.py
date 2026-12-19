@@ -82,6 +82,15 @@ async def escalate(bot, msg, question, draft):
     await db.set(f"ask:{sent.message_id}", pid)
 
 
+async def notify_lead(bot, msg, question, note, urgent):
+    u = msg.from_user
+    who = f"{u.full_name}" + (f" (@{u.username})" if u and u.username else "") if u else msg.chat.title
+    link = f"tg://user?id={u.id}" if u else ""
+    head = "🚨 SHOSHILINCH: og'ir holat belgisi" if urgent else "🛒 Yangi buyurtma/so'rov"
+    await bot.send_message(OWNER_ID, f"{head}\n{who}\n{link}\n\n{note or '-'}\n\nOxirgi xabar:\n{question[:600]}",
+                           parse_mode=None)
+
+
 async def respond(bot, msg, question, where):
     chat = f"{msg.business_connection_id or ''}:{msg.chat.id}"
     if msg.business_connection_id and time.time() < paused.get(msg.chat.id, 0):
@@ -99,8 +108,13 @@ async def respond(bot, msg, question, where):
         res = {"action": "escalate", "text": ""}
     await remember(chat, "foydalanuvchi", question)
     action, text = res["action"], res["text"].strip()
-    # qoralama rejimida har bir javobni egasi tasdiqlaydi
-    if action == "reply" and await db.get("mode", "auto") == "tekshiruv":
+    note = (res.get("note") or "").strip()
+    urgent = action == "crisis"
+    if action in ("lead", "crisis"):
+        await notify_lead(bot, msg, question, note, urgent)
+        action = "reply"
+    # qoralama rejimida oddiy javobni egasi tasdiqlaydi; inqiroz xabari esa kutmaydi
+    if action == "reply" and not urgent and await db.get("mode", "auto") == "tekshiruv":
         action = "escalate"
     if action == "reply" and text:
         # kutish paytida egasi o'zi javob yozgan bo'lishi mumkin
@@ -177,6 +191,7 @@ owner.message.filter(F.chat.type == "private", F.from_user.id == OWNER_ID)
 owner.callback_query.filter(F.from_user.id == OWNER_ID)
 
 HELP = """Buyruqlar:
+/sotuv — konsultatsiya va mahsulot ma'lumotini yuklash
 /bilim matn — bot biladigan ma'lumot qo'shish (kurs, narx, jadval, manzil)
 /uslub matn — o'zingiz yozgan namunaviy javob yoki post
 /korish — kiritilganlarni ko'rish
@@ -194,6 +209,30 @@ HELP = """Buyruqlar:
 @owner.message(Command("start", "help"))
 async def help_(msg: Message):
     await msg.answer(HELP)
+
+
+SOTUV_FACTS = [
+    "Psixolog Muxlisa Po'latova individual konsultatsiyasi: AYOLLAR bilan ishlaydi (erkaklar so'rasa, egasiga uzat). "
+    "Mavzular: oilaviy muammolar, stress, tanadagi va ruhdagi yetishmovchiliklar, Allohga bog'lanish ilmi, ichki sokinlik.",
+    "Konsultatsiya narxi (odatdagi): oflayn 100$, onlayn 50$. HOZIR AKSIYA: oflayn 300 000 so'm, onlayn 150 000 so'm. "
+    "Aksiya qachon tugashini bilmaysan, muddat o'ylab topma. Davomiylik, qabul vaqti va manzil kiritilmagan: so'rashsa, egasiga uzat.",
+    "\"Vujudga shifo\" tabiiy mahsuloti: qora sedana, asal va zaytun yog'i aralashmasi, Qur'on oyatlari bilan ruqiya qilingan. "
+    "Egasining aytishicha, tabiiy immunitetni ko'tarishga, stressga, oshqozon-ichak faoliyatiga va qon ko'payishiga yordam beradi deb ishlatiladi. "
+    "Bu dori emas va natijaga kafolat yo'q. Narxi 225 000 so'm, yetkazib berish bepul. "
+    "Ishlab chiqaruvchining sertifikati bor (tibbiy ruxsatnoma emas). Hajmi, ishlatish tartibi va muddati kiritilmagan: so'rashsa, egasiga uzat.",
+    "Sotuv tartibi: mijoz xohlasa, ism, telefon raqami va konsultatsiya formati (onlayn/oflayn) yoki mahsulot uchun yetkazish manzilini so'ra. "
+    "To'lovni egasi o'zi kelishadi, sen to'lov ma'lumoti berma.",
+]
+
+
+@owner.message(Command("sotuv"))
+async def sales_setup(msg: Message):
+    await db.run("DELETE FROM facts WHERE text LIKE '[sotuv]%'")
+    for t in SOTUV_FACTS:
+        await db.run("INSERT INTO facts (text) VALUES ($1)", "[sotuv] " + t)
+    await msg.answer("✅ Konsultatsiya va \"Vujudga shifo\" ma'lumotlari yuklandi. Ko'rish: /korish. "
+                     "Narx yoki shartlar o'zgarsa, /ochir bilim N bilan eskisini o'chirib, /bilim bilan yangisini yozing. "
+                     "Avval /rejim tekshiruv da sinab ko'ring.")
 
 
 @owner.message(Command("bilim", "uslub"))

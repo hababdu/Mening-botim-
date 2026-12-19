@@ -50,6 +50,13 @@ Yangi reja tuzilganda sizga xabar keladi. `/navbat` da postni bekor qilasiz, `/k
 Kanalga o'zingiz qo'lda yozgan postlar ham bot uslubiga qo'shiladi. Faktlar (narx, sana) uchun `/bilim` ni to'ldiring,
 bot o'zi o'ylab topmaydi.
 
+## 6. Sotuv rejimi (konsultatsiya va "Vujudga shifo")
+    /sotuv
+Ma'lumotlar (narx, aksiya, mahsulot) bazaga yuklanadi. Mijoz sotib olishga tayyor bo'lsa, bot ism va telefonini so'raydi
+va sizga "🛒 Yangi buyurtma" xabarini yuboradi, to'lovni o'zingiz kelishasiz.
+Og'ir ruhiy holat belgisi bo'lsa, bot sotmaydi, mijozga iliq xabar va 112 ni eslatadi, sizga "🚨 SHOSHILINCH" yuboradi.
+Bot mahsulotni dori deb ko'rsatmaydi, davolash va natijani va'da qilmaydi (ai.py ichidagi SALES_GUARD).
+
 ## Bilib qo'ying
 - Shaxsiy chatda o'zingiz yozsangiz, bot o'sha chatda 30 daqiqa jim turadi (qayta ishga tushsa, bu unutiladi).
 - Ovozli xabar va rasmlar sizga yuboriladi.
