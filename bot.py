@@ -22,6 +22,8 @@ OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 CHANNEL_ID = os.getenv("CHANNEL_ID", "")          # @kanalim yoki -100...
 DAILY_LIMIT = int(os.getenv("DAILY_LIMIT", "300"))  # byudjetni himoya qiladi
 DEBOUNCE = float(os.getenv("DEBOUNCE", "8"))        # ketma-ket xabarlarni yig'ish (soniya)
+MAX_PER_DAY = int(os.getenv("MAX_PER_DAY", "3"))
+PLAN_DAYS = int(os.getenv("PLAN_DAYS", "7"))
 PAUSE = 30 * 60                                     # o'zingiz yozsangiz, bot shu chatda jim turadi
 
 router = Router()
@@ -183,6 +185,9 @@ HELP = """Buyruqlar:
 /reja 7 senariy — 1–14 kunlik kontent reja
 /post mavzu — bitta post qoralamasi
 /avto on | off — yangi rejalar tasdiqsiz chiqsinmi
+/senariy matn — kanal senariysi (mavzu, vaqtlar, uslub)
+/kanal_avto on | off — kanalni bot o'zi yuritsin
+/kanal — holat
 /navbat — rejadagi postlar"""
 
 
@@ -267,18 +272,48 @@ async def plan(msg: Message, command: CommandObject, bot: Bot):
     if command.command == "post":
         posts = posts[:1]
     status = "ok" if await db.get("avto", "off") == "on" and command.command == "reja" else "draft"
-    # birinchi kunning vaqti o'tib bo'lgan bo'lsa, reja ertadan boshlanadi
-    start = now()
-    first = [p["time"] for p in posts if p["day"] == 1]
-    if first and min(first) <= f"{start:%H:%M}":
-        start += timedelta(days=1)
-    for p in posts:
+    await schedule(bot, posts, status, now())
+
+
+
+@owner.message(Command("senariy"))
+async def set_brief(msg: Message, command: CommandObject):
+    if not command.args:
+        return await msg.answer("Kanal senariysini yozing. Masalan:\n/senariy Python boshlovchilar kanali. "
+                                "Har kuni 09:00 da foydali maslahat, 19:00 da kichik topshiriq, "
+                                "yakshanba kuni haftalik xulosa. Kurs haqida haftasiga bir marta eslatma.")
+    await db.set("senariy", command.args)
+    await msg.answer("✅ Senariy saqlandi. Ishga tushirish: /kanal_avto on")
+
+
+@owner.message(Command("kanal_avto"))
+async def channel_auto(msg: Message, command: CommandObject, bot: Bot):
+    if command.args not in ("on", "off"):
+        return await msg.answer("/kanal_avto on | off")
+    if command.args == "on":
+        if not CHANNEL_ID:
+            return await msg.answer("Avval Render'da CHANNEL_ID ni kiriting va botni kanalga admin qiling.")
+        if not await db.get("senariy"):
+            return await msg.answer("Avval /senariy bilan kanal senariysini yozing.")
         try:
-            hh, mm = map(int, p["time"].split(":"))
-            when = (start + timedelta(days=max(p["day"], 1) - 1)).replace(hour=hh, minute=mm)
-        except ValueError:
-            when = start + timedelta(days=max(p["day"], 1) - 1)
-        await add_post(bot, when, p["text"], status)
+            me = await bot.get_chat_member(CHANNEL_ID, bot.id)
+            if me.status != "administrator" or not getattr(me, "can_post_messages", False):
+                return await msg.answer("Bot kanalda post yozish huquqiga ega admin emas.")
+        except Exception as e:
+            return await msg.answer(f"Kanalga kira olmadim: {e}"[:300])
+    await db.set("kanal_avto", command.args)
+    last_topup[0] = 0
+    await msg.answer("✅ Kanal mustaqil boshqaruvi: " + ("YOQILDI. Reja tuzilmoqda." if command.args == "on"
+                                                           else "o'chirildi. Rejadagi postlar qoladi, /navbat dan bekor qiling."))
+
+
+@owner.message(Command("kanal"))
+async def channel_status(msg: Message):
+    n = await db.one("SELECT COUNT(*) AS n FROM posts WHERE status='ok'")
+    nxt = await db.one("SELECT publish_at FROM posts WHERE status='ok' ORDER BY publish_at LIMIT 1")
+    await msg.answer(f"Kanal: {CHANNEL_ID or 'ulanmagan'}\nMustaqil rejim: {await db.get('kanal_avto', 'off')}\n"
+                     f"Rejadagi postlar: {n['n']}, eng yaqini: {nxt['publish_at'] if nxt else '-'}\n"
+                     f"Senariy: {(await db.get('senariy')) or '(yo‘q)'}")
 
 
 @owner.message(Command("navbat"))
@@ -378,6 +413,20 @@ async def direct(msg: Message, bot: Bot):
     await queue(bot, msg, "botga kelgan murojaat")
 
 
+
+@public.channel_post()
+async def seen_channel_post(msg: Message):
+    text = msg.text or msg.caption
+    if not text or not CHANNEL_ID:
+        return
+    if CHANNEL_ID.lstrip("@").lower() not in (msg.chat.username or "").lower() and str(msg.chat.id) != CHANNEL_ID:
+        return
+    await db.run("INSERT INTO posts (publish_at, text, status) VALUES ($1,$2,'sent')",
+                 f"{now():%Y-%m-%d %H:%M}", text[:4000])
+    await db.run("INSERT INTO samples (text) VALUES ($1)", text[:800])
+    await db.run("DELETE FROM samples WHERE id NOT IN (SELECT id FROM samples ORDER BY id DESC LIMIT 60)")
+
+
 async def our_group(bot):
     """Kanalga ulangan muhokama guruhi. Boshqa guruhlarda bot jim turadi."""
     cached = await db.get(f"group:{CHANNEL_ID}")
@@ -403,6 +452,79 @@ async def comment(msg: Message, bot: Bot):
 
 # ---------- Ishga tushirish ----------
 
+
+async def recent_posts(n=12):
+    rows = await db.all("SELECT text FROM posts WHERE status IN ('sent','ok','draft') "
+                        "ORDER BY id DESC LIMIT $1", n)
+    return "\n---\n".join(r["text"][:300] for r in rows)
+
+
+async def schedule(bot, posts, status, start, quiet=False):
+    """AI rejasini vaqtlarga qo'yadi. Birinchi kun vaqti o'tgan bo'lsa, ertadan boshlaydi."""
+    first = [p["time"] for p in posts if p["day"] == 1]
+    if first and min(first) <= f"{start:%H:%M}" and start.date() == now().date():
+        start += timedelta(days=1)
+    per_day = {}
+    made = []
+    for p in posts:
+        day = max(int(p["day"]), 1)
+        per_day[day] = per_day.get(day, 0) + 1
+        if per_day[day] > MAX_PER_DAY or not p["text"].strip():
+            continue  # kuniga cheklov: bot kanalni spamlamasin
+        try:
+            hh, mm = map(int, p["time"].split(":"))
+            when = (start + timedelta(days=day - 1)).replace(hour=hh, minute=mm)
+        except ValueError:
+            when = (start + timedelta(days=day - 1)).replace(hour=19, minute=0)
+        if when <= now():
+            when = now() + timedelta(minutes=5)
+        made.append(when)
+        if quiet:
+            row = await db.one("INSERT INTO posts (publish_at, text, status) VALUES ($1,$2,$3) RETURNING id",
+                               when.strftime("%Y-%m-%d %H:%M"), p["text"][:4000], status)
+        else:
+            await add_post(bot, when, p["text"], status)
+    return made
+
+
+async def top_up(bot):
+    """Mustaqil rejim: reja 2 kundan qisqa qolsa, senariy bo'yicha yangisini o'zi tuzadi."""
+    if await db.get("kanal_avto", "off") != "on" or not CHANNEL_ID:
+        return
+    brief = await db.get("senariy")
+    if not brief:
+        return
+    last = await db.one("SELECT MAX(publish_at) AS m FROM posts WHERE status IN ('ok','sending')")
+    horizon = now() + timedelta(days=2)
+    if last and last["m"] and datetime.strptime(last["m"], "%Y-%m-%d %H:%M").replace(tzinfo=TZ) > horizon:
+        return
+    # xato bo'lsa har soatda urinmaymiz: kuniga bir marta xabar beramiz
+    if await db.get("topup_fail") == f"{now():%Y-%m-%d}":
+        return
+    if not await within_limit():
+        return
+    facts, samples = await knowledge()
+    try:
+        posts = await ai.plan(facts, samples, brief, PLAN_DAYS, f"{now():%Y-%m-%d %H:%M}", await recent_posts())
+        start = now()
+        if last and last["m"]:
+            start = max(start, datetime.strptime(last["m"], "%Y-%m-%d %H:%M").replace(tzinfo=TZ) + timedelta(days=1))
+            start = start.replace(hour=0, minute=0)
+        made = await schedule(bot, posts, "ok", start, quiet=True)
+    except Exception:
+        log.exception("Avto-reja xatosi")
+        await db.set("topup_fail", f"{now():%Y-%m-%d}")
+        await bot.send_message(OWNER_ID, "⚠️ Kanal uchun yangi reja tuza olmadim. Ertaga qayta urinaman.")
+        return
+    if made:
+        await bot.send_message(
+            OWNER_ID, f"📅 Kanal uchun {len(made)} ta yangi post rejalashtirildi "
+                      f"({min(made):%d.%m} – {max(made):%d.%m}). Ko'rish yoki bekor qilish: /navbat. "
+                      "To'xtatish: /kanal_avto off")
+
+last_topup = [0.0]
+
+
 async def scheduler(bot):
     while True:
         try:
@@ -410,6 +532,9 @@ async def scheduler(bot):
                                f"{now():%Y-%m-%d %H:%M}")
             for r in due:
                 await publish(bot, r["id"])
+            if time.time() - last_topup[0] > 3600:
+                last_topup[0] = time.time()
+                await top_up(bot)
         except Exception:
             log.exception("Rejalashtiruvchi xatosi")
         await asyncio.sleep(30)

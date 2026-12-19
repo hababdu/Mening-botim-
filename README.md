@@ -41,6 +41,15 @@ Kompyuterda sinash: `pip install -r requirements.txt`, o'zgaruvchilarni o'rnatin
 
 Avval `tekshiruv` rejimida 2–3 kun ishlating. Javoblar yoqsa `/rejim auto` qiling.
 
+## 5. Kanalni mustaqil yuritish
+    /senariy Python boshlovchilar kanali. Har kuni 09:00 da maslahat, 19:00 da topshiriq, yakshanba xulosa. Haftada bir marta kurs eslatmasi.
+    /kanal_avto on
+Bot har soatda tekshiradi: reja 2 kundan qisqa qolsa, senariy bo'yicha 7 kunlik yangisini o'zi tuzadi
+va tasdiqsiz chiqaradi. Oldingi postlarni takrorlamaydi, kuniga 3 tadan ko'p chiqarmaydi (MAX_PER_DAY).
+Yangi reja tuzilganda sizga xabar keladi. `/navbat` da postni bekor qilasiz, `/kanal_avto off` hammasini to'xtatadi.
+Kanalga o'zingiz qo'lda yozgan postlar ham bot uslubiga qo'shiladi. Faktlar (narx, sana) uchun `/bilim` ni to'ldiring,
+bot o'zi o'ylab topmaydi.
+
 ## Bilib qo'ying
 - Shaxsiy chatda o'zingiz yozsangiz, bot o'sha chatda 30 daqiqa jim turadi (qayta ishga tushsa, bu unutiladi).
 - Ovozli xabar va rasmlar sizga yuboriladi.

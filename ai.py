@@ -141,12 +141,13 @@ class AI:
         user = f"Joy: {where}\nOldingi yozishma:\n{history or '(yoq)'}\n\nYangi xabar:\n{message}"
         return await self._json(system, user, ANSWER_SCHEMA, 4000)
 
-    async def plan(self, facts, samples, topic, days, today):
+    async def plan(self, facts, samples, topic, days, today, recent=""):
         system = (
             "Sen ta'lim yo'nalishidagi Telegram kanali uchun kontent tayyorlaysan. Egasining uslubida yoz. "
             "Oddiy matn, markdown belgilarisiz, har post 1200 belgidan oshmasin. "
             "Narx, sana, natija, mijoz fikri kabi faktlarni o'ylab topma: faqat BILIMLAR dan ol.\n\n"
-            f"BILIMLAR:\n{facts or '(yoq)'}\n\nUSLUB NAMUNALARI:\n{samples or '(yoq)'}"
+            f"BILIMLAR:\n{facts or '(yoq)'}\n\nUSLUB NAMUNALARI:\n{samples or '(yoq)'}\n\n"
+            f"OXIRGI POSTLAR (takrorlama, mavzu va jumlalarni qaytarma):\n{recent or '(yoq)'}"
         )
         user = (
             f"Bugun {today}. Senariy/mavzu: {topic}\n{days} kunlik reja tuz. day: 1 dan {days} gacha, "
